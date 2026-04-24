@@ -1,0 +1,171 @@
+// =============================================================================
+// Grafana Cloud remote endpoints
+// =============================================================================
+
+remotecfg {
+  url            = sys.env("GCLOUD_FM_URL")
+  id             = sys.env("HOST_ID")
+  poll_frequency = "60s"
+
+  basic_auth {
+    username = sys.env("GCLOUD_FM_HOSTED_ID")
+    password = sys.env("GCLOUD_RW_API_KEY")
+  }
+}
+
+prometheus.remote_write "grafana_cloud" {
+  endpoint {
+    url = sys.env("GCLOUD_HOSTED_METRICS_URL")
+
+    basic_auth {
+      username = sys.env("GCLOUD_HOSTED_METRICS_ID")
+      password = sys.env("GCLOUD_RW_API_KEY")
+    }
+  }
+}
+
+loki.write "grafana_cloud" {
+  endpoint {
+    url = sys.env("GCLOUD_HOSTED_LOGS_URL")
+
+    basic_auth {
+      username = sys.env("GCLOUD_HOSTED_LOGS_ID")
+      password = sys.env("GCLOUD_RW_API_KEY")
+    }
+  }
+}
+
+// =============================================================================
+// MySQL
+// =============================================================================
+
+prometheus.exporter.mysql "mysql_demo" {
+  data_source_name = "alloy:alloy_pass@(mysql:3306)/"
+  enable_collectors = [
+    "perf_schema.eventsstatements",
+    "perf_schema.eventsstatementssum",
+    "perf_schema.eventswaits",
+    "perf_schema.file_events",
+    "perf_schema.tableiowaits",
+    "perf_schema.indexiowaits",
+    "info_schema.processlist",
+    "info_schema.innodb_metrics",
+  ]
+  perf_schema.eventsstatements {
+    limit      = 100
+    text_limit = 0
+  }
+}
+
+prometheus.scrape "mysql_demo" {
+  targets         = discovery.relabel.database_observability_mysql.output
+  forward_to      = [prometheus.remote_write.grafana_cloud.receiver]
+  scrape_interval = "30s"
+  job_name        = "integrations/mysql"
+}
+
+database_observability.mysql "mysql_demo" {
+  data_source_name = "alloy:alloy_pass@(mysql:3306)/"
+  targets          = prometheus.exporter.mysql.mysql_demo.targets
+  forward_to       = [loki.relabel.database_observability_mysql.receiver]
+
+  query_samples {  
+    disable_query_redaction = true  
+  }
+}
+
+loki.relabel "database_observability_mysql" {
+  forward_to = [loki.write.grafana_cloud.receiver]
+  rule {
+    target_label = "instance"
+    replacement  = "mysql_demo"
+  }
+}
+
+discovery.relabel "database_observability_mysql" {
+  targets = database_observability.mysql.mysql_demo.targets
+
+  rule {
+    target_label = "job"
+    replacement  = "integrations/db-o11y"
+  }
+  rule {
+    source_labels = ["instance"]
+    target_label  = "dsn"
+  }
+  rule {
+    target_label = "instance"
+    replacement  = "mysql_demo"
+  }
+}
+
+
+// =============================================================================
+// PostgreSQL
+// =============================================================================
+
+prometheus.exporter.postgres "pg_demo" {
+  data_source_names = ["postgresql://alloy:alloy_pass@postgres:5432/shop?sslmode=disable"]
+  
+  enabled_collectors = ["stat_statements"]
+
+  autodiscovery {
+    enabled = true
+  }
+
+  stat_statements {
+    exclude_users      = ["alloy"]
+    exclude_databases  = ["rdsadmin"]
+  }
+}
+
+prometheus.scrape "pg_demo" {
+  targets         = discovery.relabel.database_observability_pg_demo.output
+  forward_to      = [prometheus.remote_write.grafana_cloud.receiver]
+  scrape_interval = "30s"
+  job_name        = "integrations/postgres_exporter"
+}
+
+loki.relabel "database_observability_pg_demo" {
+  forward_to = [loki.write.grafana_cloud.receiver]
+
+  // OPTIONAL: add any additional relabeling rules; must be consistent with rules in "discovery.relabel"
+  rule {
+    target_label = "instance"
+    replacement  = "pg_demo"
+  }
+  rule {
+    target_label = "environment"
+    replacement  = "demo"
+  }
+}
+
+discovery.relabel "database_observability_pg_demo" {
+  targets = database_observability.postgres.pg_demo.targets
+
+  rule {
+    target_label = "job"
+    replacement  = "integrations/db-o11y"
+  }
+  rule {
+    source_labels = ["instance"]
+    target_label  = "dsn"
+  }
+  rule {
+    target_label = "instance"
+    replacement  = "pg_demo"
+  }
+}
+
+
+database_observability.postgres "pg_demo" {
+  data_source_name  = "postgresql://alloy:alloy_pass@postgres:5432/shop?sslmode=disable"
+  targets           = prometheus.exporter.postgres.pg_demo.targets
+  forward_to        = [loki.relabel.database_observability_pg_demo.receiver]
+  enable_collectors = ["query_details", "query_samples", "schema_details", "explain_plans"]
+  exclude_users     = ["alloy"]
+
+  query_samples {  
+    disable_query_redaction = true  
+  }
+}
